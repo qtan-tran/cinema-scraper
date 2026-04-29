@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# Scraper outputs — don't commit personal data to the public repo
+cinema_films.xlsx
+cinema_films.csv
+scraper.log
+cron.log
+
+# OS noise
+.DS_Store
+Thumbs.db
