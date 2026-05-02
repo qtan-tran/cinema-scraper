@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "WebFetch(domain:www.arthousekinos-bielefeld.de)",
+      "WebFetch(domain:www.cinemazed.be)",
+      "Bash(curl -s -I -L \"https://www.arthousekinos-bielefeld.de/programm/lichtwerk/\")",
+      "Bash(curl -s -L -A \"Mozilla/5.0 \\(Windows NT 10.0; Win64; x64\\) AppleWebKit/537.36 \\(KHTML, like Gecko\\) Chrome/124.0.0.0 Safari/537.36\" \"https://www.arthousekinos-bielefeld.de/programm/\")",
+      "Bash(python3 -c ' *)",
+      "Bash(curl -s -L --compressed -A \"Mozilla/5.0 \\(Windows NT 10.0; Win64; x64\\) AppleWebKit/537.36 \\(KHTML, like Gecko\\) Chrome/124.0.0.0 Safari/537.36\" \"https://www.arthousekinos-bielefeld.de/programm/\" -o /tmp/arthaus.html)",
+      "Read(//tmp/**)",
+      "Bash(curl -s -A \"Mozilla/5.0 \\(Windows NT 10.0; Win64; x64\\) AppleWebKit/537.36 \\(KHTML, like Gecko\\) Chrome/120.0.0.0 Safari/537.36\" \"https://www.arthousekinos-bielefeld.de/programm/\")",
+      "Bash(curl -s -A \"Mozilla/5.0 \\(Windows NT 10.0; Win64; x64\\) AppleWebKit/537.36 \\(KHTML, like Gecko\\) Chrome/120.0.0.0 Safari/537.36\" \"https://www.cinemazed.be/en/schedule-leuven\")",
+      "WebFetch(domain:www.imdb.com)"
+    ]
+  }
+}

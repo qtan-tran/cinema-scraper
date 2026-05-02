@@ -38,16 +38,15 @@ import argparse
 import csv
 import json
 import logging
+import os
 import random
 import re
 import sys
 import time
 import urllib.robotparser
-from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse
-from urllib.parse import quote as url_quote
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Third-party imports
@@ -86,16 +85,9 @@ REQUEST_TIMEOUT    = 20     # HTTP timeout in seconds
 RETRY_HOUR         = 9      # hour (24 h) for the Thursday retry if Wednesday fails
 MAX_RETRIES        = 3      # per-URL retry attempts on transient network errors
 
-IMDB_BASE       = "https://www.imdb.com"
-IMDB_SEARCH_URL = IMDB_BASE + "/find/?q={query}&s=tt&ttype=ft&ref_=fn_ft"
-IMDB_TITLE_URL  = IMDB_BASE + "/title/{imdb_id}/"
-
-# Keywords that identify a prestigious festival award / nomination
-AWARD_FESTIVALS = [
-    "cannes", "berlin", "venice", "berlinale",
-    "palme d'or", "golden bear", "golden lion",
-    "silver bear", "grand prix", "jury prize", "palme",
-]
+# OMDb API – set OMDB_API_KEY in your environment (free at https://www.omdbapi.com/apikey.aspx)
+OMDB_API_KEY  = os.environ.get("OMDB_API_KEY", "")
+OMDB_BASE_URL = "https://www.omdbapi.com/"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # User-agent pool  (one is chosen at random per request)
@@ -118,48 +110,48 @@ CINEMAS: List[Dict[str, Any]] = [
     {
         "name":         "Metropole",
         "city":         "Lille, France",
-        "base_url":     "https://www.cinema-metropole.fr",
-        "schedule_url": "https://www.cinema-metropole.fr/programme",
+        "base_url":     "https://www.cinefil.com",
+        "schedule_url": "https://www.cinefil.com/cinema/le-metropole-lille/programmation",
         "parser":       "parse_metropole",
         "js_required":  False,
     },
     {
         "name":         "Majestic",
         "city":         "Lille, France",
-        "base_url":     "https://www.majestic-cinema.com",
-        "schedule_url": "https://www.majestic-cinema.com/programme",
-        "parser":       "parse_majestic",
+        "base_url":     "https://www.cinefil.com",
+        "schedule_url": "https://www.cinefil.com/cinema/majestic-lille/programmation",
+        "parser":       "parse_metropole",
         "js_required":  False,
     },
     {
         "name":         "Kamera",
         "city":         "Bielefeld, Germany",
-        "base_url":     "https://www.kamera-bielefeld.de",
-        "schedule_url": "https://www.kamera-bielefeld.de/spielplan/",
+        "base_url":     "https://kamera-bielefeld.critic.de",
+        "schedule_url": "https://kamera-bielefeld.critic.de/kinoprogramm/",
         "parser":       "parse_kamera",
         "js_required":  False,
     },
     {
         "name":         "Lichtwerk",
         "city":         "Bielefeld, Germany",
-        "base_url":     "https://www.lichtwerk.de",
-        "schedule_url": "https://www.lichtwerk.de/programm/",
+        "base_url":     "https://lichtwerk-im-ravensberger-park-bielefeld.critic.de",
+        "schedule_url": "https://lichtwerk-im-ravensberger-park-bielefeld.critic.de/kinoprogramm/",
         "parser":       "parse_lichtwerk",
         "js_required":  False,
     },
     {
         "name":         "Cinema Zed",
         "city":         "Leuven, Belgium",
-        "base_url":     "https://www.zed.be",
-        "schedule_url": "https://www.zed.be/nl/programma",
+        "base_url":     "https://www.cinemazed.be",
+        "schedule_url": "https://www.cinemazed.be/nl/alle-films-leuven",
         "parser":       "parse_zed",
-        "js_required":  True,   # React-rendered calendar widget
+        "js_required":  False,
     },
     {
         "name":         "Abaton",
         "city":         "Hamburg, Germany",
-        "base_url":     "https://www.abaton.de",
-        "schedule_url": "https://www.abaton.de/programm/",
+        "base_url":     "https://www.kino-zeit.de",
+        "schedule_url": "https://www.kino-zeit.de/kinoprogramm/hamburg/abaton-kino-hamburg",
         "parser":       "parse_abaton",
         "js_required":  False,
     },
@@ -167,18 +159,11 @@ CINEMAS: List[Dict[str, Any]] = [
 
 # Canonical column order for the output spreadsheet
 OUTPUT_COLUMNS = [
-    "date_scraped",
-    "cinema_name",
     "film_title",
     "original_title",
-    "country",
     "director",
-    "imdb_rating",
-    "imdb_votes",
-    "awards",
-    "imdb_id",
-    "imdb_link",
-    "raw_imdb_string",
+    "year",
+    "country",
 ]
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -268,7 +253,52 @@ def fetch_html(url: str, retries: int = MAX_RETRIES) -> Optional[str]:
     return None
 
 
+def fetch_html_post(url: str, data: Dict[str, str], retries: int = MAX_RETRIES) -> Optional[str]:
+    """Fetch *url* with POST data, retry logic and polite delay."""
+    polite_delay()
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.post(
+                url, headers=random_headers(),
+                timeout=REQUEST_TIMEOUT, data=data, allow_redirects=True,
+            )
+            resp.raise_for_status()
+            log.info("Fetched POST %s [HTTP %d]", url, resp.status_code)
+            return resp.text
+        except requests.HTTPError as exc:
+            log.error("HTTP error for POST %s: %s", url, exc)
+            if exc.response is not None and exc.response.status_code in (403, 404, 410):
+                return None
+        except requests.RequestException as exc:
+            log.warning("Attempt %d/%d failed for POST %s: %s", attempt, retries, url, exc)
+            if attempt < retries:
+                time.sleep(attempt * 3)
+    log.error("All %d attempts exhausted for POST %s", retries, url)
+    return None
+
+
+def fetch_ugc_showings(initial_url: str, html: str) -> Optional[str]:
+    """Fetch the UGC showings page using the hidden cinema showings forms."""
+    soup = BeautifulSoup(html, "lxml")
+    filters = {
+        inp.get("name"): inp.get("value", "")
+        for inp in soup.select("form#filtersForm input[name]")
+    }
+    search = {
+        inp.get("name"): inp.get("value", "")
+        for inp in soup.select("form#searchForm input[name]")
+    }
+    if not filters:
+        log.warning("UGC: filtersForm not found on %s", initial_url)
+        return None
+    ajax_url = urljoin(initial_url, "/showingsCinemaAjaxAction!getShowingsForCinemaPage.action")
+    payload = {**filters, **search}
+    log.info("UGC: fetching showings via AJAX %s", ajax_url)
+    return fetch_html_post(ajax_url, payload)
+
+
 def fetch_html_selenium(url: str) -> Optional[str]:
+
     """
     Render *url* using headless Chrome via Selenium.
     Returns the fully-rendered HTML, or None on failure.
@@ -286,7 +316,7 @@ def fetch_html_selenium(url: str) -> Optional[str]:
         )
         return None
 
-    log.info("Selenium (headless Chrome) → %s", url)
+    log.info("Selenium (headless Chrome) rendering %s", url)
     opts = ChromeOptions()
     opts.add_argument("--headless=new")
     opts.add_argument("--no-sandbox")
@@ -297,9 +327,11 @@ def fetch_html_selenium(url: str) -> Optional[str]:
     try:
         driver = webdriver.Chrome(options=opts)
         driver.get(url)
-        WebDriverWait(driver, 15).until(
-            EC.presence_of_element_located((By.TAG_NAME, "main"))
+        # Wait for body to be present (always available), then give JS a moment
+        WebDriverWait(driver, 20).until(
+            EC.presence_of_element_located((By.TAG_NAME, "body"))
         )
+        time.sleep(3)
         html = driver.page_source
         log.info("Selenium: page rendered successfully.")
         return html
@@ -312,202 +344,82 @@ def fetch_html_selenium(url: str) -> Optional[str]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# IMDB enrichment
+# OMDb enrichment
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Returned when IMDB lookup fails entirely
-EMPTY_IMDB: Dict[str, str] = {
-    "imdb_id":         "",
-    "imdb_link":       "",
-    "imdb_rating":     "",
-    "imdb_votes":      "",
-    "raw_imdb_string": "",
-    "director":        "",
-    "awards":          "",
-}
 
 
-def _extract_awards(soup: BeautifulSoup) -> str:
+def omdb_lookup(title: str, year: Optional[int] = None) -> Dict[str, str]:
     """
-    Scan an IMDB title page for Cannes / Berlin / Venice mentions.
-    Returns a compact pipe-delimited summary (max 3 entries) or "".
+    Look up a film via the OMDb API and return director, year, and country.
+    Returns a dict with keys: director, year, country (all str, may be empty).
+    Requires OMDB_API_KEY env var; returns all-empty dict when key is absent.
     """
-    found: List[str] = []
+    empty: Dict[str, str] = {"director": "", "year": "", "country": ""}
+    if not OMDB_API_KEY:
+        return empty
 
-    # 1. Structured awards bar
-    awards_bar = soup.select_one('[data-testid="awards"]')
-    if awards_bar:
-        text = awards_bar.get_text(" ", strip=True)
-        for kw in AWARD_FESTIVALS:
-            if kw.lower() in text.lower():
-                for sentence in re.split(r"[.\n]", text):
-                    if kw.lower() in sentence.lower():
-                        clean = re.sub(r"\s+", " ", sentence).strip()
-                        if clean and clean not in found:
-                            found.append(clean)
-                break
+    search_title = _clean_title(title)
+    params: Dict[str, str] = {"apikey": OMDB_API_KEY, "t": search_title, "type": "movie"}
+    if year:
+        params["y"] = str(year)
 
-    # 2. Award information metadata block
-    award_info = soup.select_one('[data-testid="award_information"]')
-    if award_info:
-        text = award_info.get_text(" ", strip=True)
-        for kw in AWARD_FESTIVALS:
-            if kw.lower() in text.lower():
-                clean = re.sub(r"\s+", " ", text[:200]).strip()
-                if clean and clean not in found:
-                    found.append(clean)
-                break
-
-    # 3. Full-page regex fallback (won/nominated near festival name)
-    if not found:
-        pattern = re.compile(
-            r"(won|nominated|award|prize).{0,80}"
-            r"(cannes|berlin|venice|palme|golden bear|golden lion)",
-            re.IGNORECASE,
+    try:
+        time.sleep(IMDB_SEARCH_DELAY)
+        resp = requests.get(
+            OMDB_BASE_URL, params=params,
+            headers=random_headers(), timeout=REQUEST_TIMEOUT,
         )
-        page_text = soup.get_text(" ")
-        for m in pattern.finditer(page_text):
-            snippet = re.sub(r"\s+", " ", m.group(0)).strip()
-            if snippet and snippet not in found:
-                found.append(snippet)
-            if len(found) >= 3:
-                break
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as exc:
+        log.warning("OMDb request failed for '%s': %s", title, exc)
+        return empty
 
-    return " | ".join(found[:3])
+    if data.get("Response") != "True":
+        log.warning("OMDb: no result for '%s' (%s)", title, data.get("Error", "unknown"))
+        return empty
 
+    def _na(val: object) -> str:
+        s = str(val).strip()
+        return "" if s in ("N/A", "n/a") else s
 
-def imdb_lookup(title: str, year: Optional[int] = None) -> Dict[str, str]:
-    """
-    Search IMDB for *title* (optionally narrowed by *year*).
-    Returns a dict with the same keys as EMPTY_IMDB, enriched with:
-      imdb_id, imdb_link, imdb_rating, imdb_votes, raw_imdb_string,
-      director, awards
-    """
-    time.sleep(IMDB_SEARCH_DELAY)
-    query = f"{title} {year}" if year else title
-    search_url = IMDB_SEARCH_URL.format(query=url_quote(query))
+    director = _na(data.get("Director", ""))
+    omdb_year = _na(data.get("Year", ""))
+    country  = _na(data.get("Country", ""))
 
-    html = fetch_html(search_url)
-    if not html:
-        log.warning("IMDB: no response for '%s'", title)
-        return EMPTY_IMDB.copy()
-
-    soup = BeautifulSoup(html, "lxml")
-
-    # ── Step 1: find the first film result and extract its tt-ID ──────────
-    imdb_id   = ""
-    title_url = ""
-
-    # New IMDB layout (2023+): results are <li class="ipc-metadata-list-summary-item">
-    result_items = soup.select("li.ipc-metadata-list-summary-item")
-    if result_items:
-        link_el = result_items[0].select_one("a[href*='/title/tt']")
-        if link_el:
-            m = re.search(r"/(tt\d+)/", link_el.get("href", ""))
-            if m:
-                imdb_id   = m.group(1)
-                title_url = IMDB_TITLE_URL.format(imdb_id=imdb_id)
-    else:
-        # Legacy layout
-        for link in soup.select("td.result_text a[href*='/title/tt']"):
-            m = re.search(r"/(tt\d+)/", link.get("href", ""))
-            if m:
-                imdb_id   = m.group(1)
-                title_url = IMDB_TITLE_URL.format(imdb_id=imdb_id)
-                break
-
-    if not imdb_id:
-        log.warning("IMDB: no tt-ID found for '%s'", title)
-        return EMPTY_IMDB.copy()
-
-    # ── Step 2: fetch the title page for rating / director / awards ────────
-    time.sleep(random.uniform(1.5, 2.5))
-    title_html = fetch_html(title_url)
-    if not title_html:
-        log.warning("IMDB: could not fetch title page %s", imdb_id)
-        result = EMPTY_IMDB.copy()
-        result["imdb_id"]   = imdb_id
-        result["imdb_link"] = title_url
-        return result
-
-    ts = BeautifulSoup(title_html, "lxml")
-
-    # Rating
-    rating_el = ts.select_one(
-        '[data-testid="hero-rating-bar__aggregate-rating__score"] span'
-    )
-    if not rating_el:
-        rating_el = ts.select_one("span[itemprop='ratingValue']")
-    rating = rating_el.get_text(strip=True) if rating_el else ""
-
-    # Votes
-    votes_el = ts.select_one(
-        '[data-testid="hero-rating-bar__aggregate-rating__score"] ~ div'
-    )
-    if not votes_el:
-        votes_el = ts.select_one("span[itemprop='ratingCount']")
-    votes_raw   = votes_el.get_text(strip=True) if votes_el else ""
-    votes_clean = re.sub(r"[^\d,KMk.]", "", votes_raw)
-
-    # Director(s) — new layout: credits block with "Director" label
-    directors: List[str] = []
-    for credit_li in ts.select('[data-testid="title-pc-principal-credit"]'):
-        label = credit_li.select_one("span.ipc-metadata-list-item__label")
-        if label and "director" in label.get_text(strip=True).lower():
-            for a in credit_li.select("a"):
-                name = a.get_text(strip=True)
-                if name:
-                    directors.append(name)
-    if not directors:
-        # Legacy layout
-        for span in ts.select('span[itemprop="director"] span[itemprop="name"]'):
-            directors.append(span.get_text(strip=True))
-    director_str = ", ".join(directors)
-
-    # Awards
-    awards_str = _extract_awards(ts)
-
-    raw_imdb = f"{rating} ({votes_clean})" if rating else ""
-    log.info(
-        "IMDB: '%s' → %s | id=%s | director=%s | awards=%s",
-        title, raw_imdb or "no rating", imdb_id,
-        director_str or "—", awards_str or "—",
-    )
-
-    return {
-        "imdb_id":         imdb_id,
-        "imdb_link":       title_url,
-        "imdb_rating":     rating,
-        "imdb_votes":      votes_clean,
-        "raw_imdb_string": raw_imdb,
-        "director":        director_str,
-        "awards":          awards_str,
-    }
+    log.info("OMDb: '%s' → year=%s | director=%s | country=%s",
+             title, omdb_year or "?", director or "—", country or "—")
+    return {"director": director, "year": omdb_year, "country": country}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Deduplication helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
-def load_existing_imdb_ids(path: Path) -> Set[str]:
+def load_existing_title_years(path: Path) -> Set[Tuple[str, str]]:
     """
-    Read the output file and return the set of IMDB tt-IDs already stored.
-    Returns an empty set if the file does not yet exist.
+    Read the output file and return a set of (normalised_title, year) pairs
+    already stored, used to skip duplicates across cinemas and runs.
     """
     if not path.exists():
         return set()
     try:
         suffix = path.suffix.lower()
         if suffix == ".xlsx":
-            df = pd.read_excel(path, engine="openpyxl", usecols=["imdb_id"])
+            df = pd.read_excel(path, engine="openpyxl", usecols=["film_title", "year"])
         else:
-            df = pd.read_csv(path, usecols=["imdb_id"], encoding="utf-8-sig")
-        ids = set(df["imdb_id"].dropna().astype(str).str.strip())
-        ids.discard("")
-        log.info("Loaded %d existing IMDB ID(s) from %s", len(ids), path)
-        return ids
+            df = pd.read_csv(path, usecols=["film_title", "year"], encoding="utf-8-sig")
+        pairs: Set[Tuple[str, str]] = set()
+        for _, row in df.iterrows():
+            t = str(row["film_title"]).strip().lower()
+            y = str(row["year"]).strip()
+            if t:
+                pairs.add((t, y))
+        log.info("Loaded %d existing title/year pair(s) from %s", len(pairs), path)
+        return pairs
     except Exception as exc:
-        log.warning("Could not load existing IMDB IDs from %s: %s", path, exc)
+        log.warning("Could not load existing title/year pairs from %s: %s", path, exc)
         return set()
 
 
@@ -520,6 +432,19 @@ def _safe_text(el) -> str:
     return el.get_text(separator=" ", strip=True) if el else ""
 
 
+def _clean_title(title: str) -> str:
+    """Remove trailing language/subtitle qualifiers such as (OmU) from film titles."""
+    if not title:
+        return title
+
+    cleaned = re.sub(
+        r"\s*\((?:[A-Za-zÀ-ÖØ-öø-ÿ\s\.\-/']+)\)\s*$",
+        "",
+        title,
+    ).strip()
+    return cleaned if cleaned else title
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Cinema-specific parsers
 # Each receives raw HTML and returns List[Dict] with keys:
@@ -528,38 +453,21 @@ def _safe_text(el) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def parse_metropole(html: str) -> List[Dict[str, str]]:
-    """Ciné Metropole, Lille — /programme"""
+    """Ciné Metropole, Lille — https://www.cinefil.com/cinema/le-metropole-lille/programmation"""
     films: List[Dict[str, str]] = []
     if not html:
         return films
     soup = BeautifulSoup(html, "lxml")
 
-    cards = (
-        soup.select("div.film-item") or soup.select("article.film")
-        or soup.select(".movie-card") or soup.select("li.seance")
-        or soup.select("div.movie")
-    )
-    if not cards:
-        log.warning("Metropole: no film cards found; falling back to headings.")
-        for h in soup.select("h2, h3"):
-            text = _safe_text(h)
-            if 2 < len(text) < 120:
-                films.append({"title": text, "original_title": "", "country": ""})
-        return films
-
-    for card in cards:
-        title_el = (
-            card.select_one(".film-title") or card.select_one(".title")
-            or card.select_one("h2") or card.select_one("h3")
-        )
-        orig_el = card.select_one(".original-title,.vo-title,.titre-original,em")
-        ctry_el = card.select_one(".country,.pays,.land,.origin")
+    seen_titles: Set[str] = set()
+    for title_el in soup.select('h3 a[href*="/film/"]'):
         title = _safe_text(title_el)
-        if title:
+        if title and title not in seen_titles:
+            seen_titles.add(title)
             films.append({
                 "title":          title,
-                "original_title": _safe_text(orig_el),
-                "country":        _safe_text(ctry_el),
+                "original_title": "",
+                "country":        "",
             })
 
     log.info("Metropole: %d film(s)", len(films))
@@ -567,254 +475,158 @@ def parse_metropole(html: str) -> List[Dict[str, str]]:
 
 
 def parse_majestic(html: str) -> List[Dict[str, str]]:
-    """Majestic, Lille — /programme"""
+    """Majestic, Lille — https://www.metropolelille.com/majestic/reserver/"""
+    # Uses the same structure as Metropole
+    return parse_metropole(html)
+
+
+def parse_ugc(html: str) -> List[Dict[str, str]]:
+    """UGC Lille cinemas — AJAX-loaded UGC showings pages."""
     films: List[Dict[str, str]] = []
     if not html:
         return films
     soup = BeautifulSoup(html, "lxml")
 
-    cards = (
-        soup.select("div.film") or soup.select("div.movie")
-        or soup.select("article") or soup.select(".programme-item")
-        or soup.select(".seance-film")
-    )
+    seen: Set[str] = set()
+    for slide in soup.select(".slider-item"):
+        title_el = slide.select_one(".block--title a.color--dark-blue, .block--title a, a[title][href*='film_']")
+        if not title_el:
+            continue
+        title = _safe_text(title_el) or title_el.get("title", "").strip()
+        if not title or title in seen:
+            continue
+        seen.add(title)
+        films.append({
+            "title":          title,
+            "original_title": "",
+            "country":        "",
+        })
+
+    log.info("UGC: %d film(s)", len(films))
+    return films
+
+
+def _parse_critic_programm(html: str) -> List[Dict[str, str]]:
+    """
+    Shared helper for Kamera and Lichtwerk critic.de program pages.
+
+    Each film is represented as an <article> element with a nested <h3>
+    title link. We collect unique titles from those blocks.
+    """
+    films: List[Dict[str, str]] = []
+    if not html:
+        return films
+    soup = BeautifulSoup(html, "lxml")
     seen: Set[str] = set()
 
-    if not cards:
-        log.warning("Majestic: no film cards; falling back to headings.")
-        for h in soup.select("h2, h3, .titre"):
-            text = _safe_text(h)
-            if 2 < len(text) < 120 and text not in seen:
-                seen.add(text)
-                films.append({"title": text, "original_title": "", "country": ""})
-        return films
+    for article in soup.select("article"):
+        title_el = article.select_one("h3 a")
+        if not title_el:
+            continue
+        title = _safe_text(title_el)
+        if not title or title in seen:
+            continue
+        seen.add(title)
+        films.append({"title": title, "original_title": "", "country": ""})
 
-    for card in cards:
-        title_el = card.select_one(".titre,.film-title,.title,h2,h3")
-        orig_el  = card.select_one(".titre-original,.vo,em,.original")
-        ctry_el  = card.select_one(".pays,.country,.nationalite")
-        title    = _safe_text(title_el)
-        if title and title not in seen:
-            seen.add(title)
-            films.append({
-                "title":          title,
-                "original_title": _safe_text(orig_el),
-                "country":        _safe_text(ctry_el),
-            })
-
-    log.info("Majestic: %d film(s)", len(films))
     return films
 
 
 def parse_kamera(html: str) -> List[Dict[str, str]]:
-    """Kamera, Bielefeld — /spielplan/"""
-    films: List[Dict[str, str]] = []
-    if not html:
-        return films
-    soup = BeautifulSoup(html, "lxml")
-
-    cards = (
-        soup.select(".film-entry") or soup.select(".movie-entry")
-        or soup.select("article.type-post") or soup.select(".spielplan-item")
-        or soup.select("div.film") or soup.select("td.film-title")
-    )
-    seen: Set[str] = set()
-
-    if cards:
-        for card in cards:
-            title_el = card.select_one("h2,h3,.entry-title,.film-title,.title")
-            orig_el  = card.select_one(".originaltitel,.original-title,em")
-            ctry_el  = card.select_one(".land,.country,.herstellungsland")
-            title    = _safe_text(title_el)
-            if title and title not in seen:
-                seen.add(title)
-                films.append({
-                    "title":          title,
-                    "original_title": _safe_text(orig_el),
-                    "country":        _safe_text(ctry_el),
-                })
-    else:
-        log.warning("Kamera: no structured cards; falling back to headings.")
-        for h in soup.select("h2, h3"):
-            text = _safe_text(h)
-            if 2 < len(text) < 120 and text not in seen:
-                seen.add(text)
-                films.append({"title": text, "original_title": "", "country": ""})
-
+    """Kamera, Bielefeld — https://kamera-bielefeld.critic.de/kinoprogramm/"""
+    films = _parse_critic_programm(html)
     log.info("Kamera: %d film(s)", len(films))
     return films
 
 
 def parse_lichtwerk(html: str) -> List[Dict[str, str]]:
-    """Lichtwerk, Bielefeld — /programm/"""
-    films: List[Dict[str, str]] = []
-    if not html:
-        return films
-    soup = BeautifulSoup(html, "lxml")
-
-    cards = (
-        soup.select(".programm-eintrag") or soup.select(".film-item")
-        or soup.select(".movie-item") or soup.select("article")
-        or soup.select("div.film")
-    )
-    seen: Set[str] = set()
-
-    if cards:
-        for card in cards:
-            title_el = card.select_one("h2,h3,h4,.filmtitel,.film-title,.title,.name")
-            orig_el  = card.select_one(".originaltitel,.original-title,.original,em")
-            ctry_el  = card.select_one(".land,.country,.herstellungsland")
-            title    = _safe_text(title_el)
-            if title and title not in seen:
-                seen.add(title)
-                films.append({
-                    "title":          title,
-                    "original_title": _safe_text(orig_el),
-                    "country":        _safe_text(ctry_el),
-                })
-    else:
-        log.warning("Lichtwerk: no structured cards; falling back to headings.")
-        for h in soup.select("h2, h3, h4"):
-            text = _safe_text(h)
-            if 2 < len(text) < 120 and text not in seen:
-                seen.add(text)
-                films.append({"title": text, "original_title": "", "country": ""})
-
+    """Lichtwerk, Bielefeld — https://lichtwerk-im-ravensberger-park-bielefeld.critic.de/kinoprogramm/"""
+    films = _parse_critic_programm(html)
     log.info("Lichtwerk: %d film(s)", len(films))
     return films
 
 
 def parse_zed(html: str) -> List[Dict[str, str]]:
     """
-    Cinema Zed, Leuven — /nl/programma
-    Selenium-rendered page.  Tries a JSON data island first, then parsed HTML.
+    Cinema Zed, Leuven — https://www.cinemazed.be/nl/alle-films-leuven
+
+    Server-rendered Drupal page. Each film is a <li> containing an
+    <a href="/nl/film/[slug]"> whose text is the title.
     """
+    import copy as _copy
     films: List[Dict[str, str]] = []
     if not html:
         return films
-
-    # Try JSON data islands embedded in the page
-    for pattern in [
-        r'window\.__(?:INITIAL_STATE|DATA|PRELOADED_STATE)__\s*=\s*(\{.*?\});',
-        r'"events"\s*:\s*(\[.*?\])',
-    ]:
-        m = re.search(pattern, html, re.DOTALL)
-        if m:
-            try:
-                data = json.loads(m.group(1))
-                events = (
-                    data if isinstance(data, list)
-                    else data.get("events") or data.get("films") or []
-                )
-                for ev in events:
-                    title = ev.get("title") or ev.get("name") or ev.get("film_title", "")
-                    if title:
-                        films.append({
-                            "title":          title,
-                            "original_title": ev.get("original_title", ""),
-                            "country":        ev.get("country", ""),
-                        })
-                if films:
-                    log.info("Zed (JSON island): %d film(s)", len(films))
-                    return films
-            except json.JSONDecodeError:
-                pass
-
-    # Fallback: parse rendered HTML
     soup = BeautifulSoup(html, "lxml")
-    cards = (
-        soup.select("div.event") or soup.select("article.event")
-        or soup.select(".film-card") or soup.select(".movie") or soup.select("article")
-    )
     seen: Set[str] = set()
 
-    if cards:
-        for card in cards:
-            title_el = card.select_one("h2,h3,h4,.title,.event-title,.naam")
-            orig_el  = card.select_one(".original-title,.originele-titel,em")
-            ctry_el  = card.select_one(".country,.land,.herkomst")
-            title    = _safe_text(title_el)
-            if title and title not in seen:
-                seen.add(title)
-                films.append({
-                    "title":          title,
-                    "original_title": _safe_text(orig_el),
-                    "country":        _safe_text(ctry_el),
-                })
-    else:
-        log.warning("Zed: no structured cards; falling back to headings.")
-        for h in soup.select("h2, h3"):
-            text = _safe_text(h)
-            if 2 < len(text) < 120 and text not in seen:
-                seen.add(text)
-                films.append({"title": text, "original_title": "", "country": ""})
+    for li in soup.select("li"):
+        a = li.select_one("a[href*='/film/']")
+        if not a:
+            continue
 
-    log.info("Zed (HTML): %d film(s)", len(films))
+        # Strip any nested <img> alt text before reading the anchor text
+        a_clone = _copy.copy(a)
+        for img in a_clone.find_all("img"):
+            img.decompose()
+        title = a_clone.get_text(" ", strip=True)
+
+        # Fallback 1: img alt attribute
+        if not title:
+            img_el = li.select_one("img")
+            if img_el:
+                title = str(img_el.get("alt") or "").strip()
+
+        # Fallback 2: humanise the URL slug
+        if not title:
+            slug = str(a.get("href") or "").split("/film/")[-1].strip("/")
+            title = slug.replace("-", " ").title()
+
+        if not title or title in seen:
+            continue
+        seen.add(title)
+        films.append({
+            "title":          title,
+            "original_title": "",
+            "country":        "",
+        })
+
+    log.info("Zed: %d film(s)", len(films))
     return films
 
 
 def parse_abaton(html: str) -> List[Dict[str, str]]:
     """
-    Abaton, Hamburg — https://www.abaton.de/programm/
-    The Abaton uses a custom CMS.  Film entries are typically structured as
-    <article class="film"> or <div class="film-item"> blocks, each with a
-    German title (h2/h3), an optional original title (.originaltitel / em),
-    and optional country info (.land).
-    Falls back to heading extraction if expected structure is absent.
+    Abaton, Hamburg — https://www.kino-zeit.de/kinoprogramm/hamburg/abaton-kino-hamburg
     """
     films: List[Dict[str, str]] = []
     if not html:
         return films
 
     soup = BeautifulSoup(html, "lxml")
-
-    # Try progressively broader selectors
-    cards = (
-        soup.select("article.film")
-        or soup.select("div.film-item")
-        or soup.select(".programm-film")
-        or soup.select(".movie-item")
-        or soup.select("div.film")
-        or soup.select("article")
-    )
+    section = soup.select_one("section.inhalt") or soup
     seen: Set[str] = set()
 
-    if cards:
-        for card in cards:
-            title_el = (
-                card.select_one("h2.film-title")
-                or card.select_one("h3.film-title")
-                or card.select_one(".filmtitel")
-                or card.select_one("h2")
-                or card.select_one("h3")
-                or card.select_one(".title")
-            )
-            orig_el = (
-                card.select_one(".originaltitel")
-                or card.select_one(".original-title")
-                or card.select_one(".ov-title")
-                or card.select_one("em")
-            )
-            ctry_el = (
-                card.select_one(".land")
-                or card.select_one(".herstellungsland")
-                or card.select_one(".country")
-            )
-            title = _safe_text(title_el)
-            if title and title not in seen:
-                seen.add(title)
-                films.append({
-                    "title":          title,
-                    "original_title": _safe_text(orig_el),
-                    "country":        _safe_text(ctry_el),
-                })
-    else:
-        log.warning("Abaton: no structured film cards; falling back to headings.")
-        for h in soup.select("h1, h2, h3"):
-            text = _safe_text(h)
-            if 2 < len(text) < 120 and text not in seen:
-                seen.add(text)
-                films.append({"title": text, "original_title": "", "country": ""})
+    for title_el in section.select("h2"):
+        title = _safe_text(title_el)
+        if not title:
+            continue
+        lower_title = title.lower()
+        if (
+            'externen inhalt' in lower_title
+            or 'leserbewertung' in lower_title
+            or 'kino-programm' in lower_title
+            or 'abaton kino' in lower_title
+        ):
+            continue
+        if title in seen:
+            continue
+        seen.add(title)
+        films.append({
+            "title":          title,
+            "original_title": "",
+            "country":        "",
+        })
 
     log.info("Abaton: %d film(s)", len(films))
     return films
@@ -824,6 +636,7 @@ def parse_abaton(html: str) -> List[Dict[str, str]]:
 PARSER_MAP: Dict[str, Any] = {
     "parse_metropole": parse_metropole,
     "parse_majestic":  parse_majestic,
+    "parse_ugc":       parse_ugc,
     "parse_kamera":    parse_kamera,
     "parse_lichtwerk": parse_lichtwerk,
     "parse_zed":       parse_zed,
@@ -836,11 +649,11 @@ PARSER_MAP: Dict[str, Any] = {
 
 def scrape_cinema(
     cinema: Dict[str, Any],
-    existing_ids: Set[str],
+    existing_keys: Set[Tuple[str, str]],
 ) -> List[Dict[str, Any]]:
     """
-    Fetch, parse, and IMDB-enrich one cinema's programme.
-    Films whose IMDB tt-ID is already in *existing_ids* are skipped (dedup).
+    Fetch, parse, and OMDb-enrich one cinema's programme.
+    Films whose (title, year) key is already in *existing_keys* are skipped.
     Returns a list of row dicts ready to become DataFrame rows.
     """
     name         = cinema["name"]
@@ -869,6 +682,13 @@ def scrape_cinema(
         log.error("%s: could not retrieve programme page.", name)
         return []
 
+    if cinema.get("ugc_cinema"):
+        ugc_html = fetch_ugc_showings(schedule_url, html)
+        if not ugc_html:
+            log.error("%s: could not retrieve UGC showings data.", name)
+            return []
+        html = ugc_html
+
     # Dispatch to parser
     parser_fn = PARSER_MAP.get(parser_name)
     if not parser_fn:
@@ -880,6 +700,12 @@ def scrape_cinema(
         log.warning("%s: parser returned 0 films (site structure may have changed).", name)
         return []
 
+    # Clean titles (remove OmU etc.) before de-duplication
+    for film in raw_films:
+        film["title"] = _clean_title(film["title"])
+        if film.get("original_title"):
+            film["original_title"] = _clean_title(film["original_title"])
+
     # De-duplicate by title within this cinema's current week
     seen_titles: Set[Tuple[str, str]] = set()
     unique_films = []
@@ -890,44 +716,33 @@ def scrape_cinema(
             unique_films.append(film)
     log.info("%s: %d unique title(s) after title de-duplication.", name, len(unique_films))
 
-    # IMDB enrichment with ID-based deduplication against spreadsheet
-    today_str   = date.today().isoformat()
+    # OMDb enrichment + cross-cinema deduplication by (title, year)
     rows: List[Dict[str, Any]] = []
-    session_ids: Set[str] = set()   # IDs seen in this run (across all cinemas)
+    session_keys: Set[Tuple[str, str]] = set()  # (title_lower, year) seen this run
 
     for film in unique_films:
         title          = film["title"]
         original_title = film.get("original_title", "")
-        country        = film.get("country", "")
 
-        # Use original title for IMDB search when available (more accurate)
+        # Search OMDb using original title when available (more accurate for non-English films)
         search_title = original_title if original_title else title
-        imdb_data    = imdb_lookup(search_title)
-        imdb_id      = imdb_data.get("imdb_id", "")
+        omdb_data    = omdb_lookup(search_title)
 
-        # Skip if this film is already in the spreadsheet or added this run
-        if imdb_id and (imdb_id in existing_ids or imdb_id in session_ids):
-            log.info(
-                "Skipping duplicate IMDB ID %s ('%s') @ %s.", imdb_id, title, name
-            )
+        year    = omdb_data.get("year", "")
+        country = omdb_data.get("country", "") or film.get("country", "")
+
+        dedup_key = (title.lower(), year)
+        if dedup_key in existing_keys or dedup_key in session_keys:
+            log.info("Skipping duplicate '%s' (%s) @ %s.", title, year or "?", name)
             continue
-
-        if imdb_id:
-            session_ids.add(imdb_id)
+        session_keys.add(dedup_key)
 
         rows.append({
-            "date_scraped":    today_str,
-            "cinema_name":     name,
-            "film_title":      title,
-            "original_title":  original_title,
-            "country":         country,
-            "director":        imdb_data.get("director", ""),
-            "imdb_rating":     imdb_data.get("imdb_rating", ""),
-            "imdb_votes":      imdb_data.get("imdb_votes", ""),
-            "awards":          imdb_data.get("awards", ""),
-            "imdb_id":         imdb_id,
-            "imdb_link":       imdb_data.get("imdb_link", ""),
-            "raw_imdb_string": imdb_data.get("raw_imdb_string", ""),
+            "film_title":     title,
+            "original_title": original_title,
+            "director":       omdb_data.get("director", ""),
+            "year":           year,
+            "country":        country,
         })
 
     log.info("%s: %d new row(s) to write.", name, len(rows))
@@ -941,18 +756,16 @@ def run_all_cinemas(test_mode: bool = False) -> None:
     """
     log.info("═══ Cinema scraper job started ═══")
 
-    # Pre-load IMDB IDs already in the spreadsheet
-    existing_ids = load_existing_imdb_ids(OUTPUT_FILE)
+    existing_keys = load_existing_title_years(OUTPUT_FILE)
 
     all_rows: List[Dict[str, Any]] = []
     for cinema in CINEMAS:
         try:
-            rows = scrape_cinema(cinema, existing_ids)
+            rows = scrape_cinema(cinema, existing_keys)
             all_rows.extend(rows)
-            # Keep existing_ids current so later cinemas see IDs added this run
+            # Keep existing_keys current so later cinemas see titles added this run
             for row in rows:
-                if row.get("imdb_id"):
-                    existing_ids.add(row["imdb_id"])
+                existing_keys.add((row["film_title"].lower(), row.get("year", "")))
         except Exception as exc:
             log.error("Unexpected error scraping %s: %s",
                       cinema["name"], exc, exc_info=True)
