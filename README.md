@@ -1,7 +1,7 @@
 # 🎬 Cinema Scraper
 
 > Automated weekly film-programme scraper for six independent arthouse cinemas.
-> Collects film titles, directors, IMDB ratings, festival awards, and more — all in one spreadsheet.
+> Collects film titles, directors, IMDB ratings, festival awards. All in one spreadsheet.
 
 ---
 
